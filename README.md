@@ -196,6 +196,45 @@ dds-coletor-rtl/
 
 ---
 
+## Publicar uma alteração no Git pelo Windows
+
+Na raiz do projeto, use o lote para versionar e publicar em `origin` na branch
+atual. Com duplo clique, ele pede a descrição. No PowerShell, a primeira linha
+abaixo mostra uma previsão local e a segunda executa a publicação.
+
+```powershell
+.\subir.bat --simular "Corrige a leitura do SSD"
+.\subir.bat "Corrige a leitura do SSD"
+```
+
+Se houver arquivos preparados com `git add`, o lote usa somente essa seleção,
+inclusive trechos preparados parcialmente. Sem seleção, inclui as alterações
+rastreadas pelo Git, inclusive exclusões. Para incluir arquivos novos, prepare
+com `git add --` todos os arquivos desejados. Os commits locais ainda não
+enviados também seguem para o remoto. Sem alterações ou commits pendentes,
+o lote encerra sem criar versão.
+
+| Mensagem | Exemplo partindo de `1.0.0` |
+|---|---|
+| `Corrige o cálculo do turno` | `1.0.1` |
+| `feat: adiciona alerta de disco` | `1.1.0` |
+| `feat!: altera o protocolo de réplica` | `2.0.0` |
+
+O lote compara numericamente a versão de `coletor/__init__.py` com as tags
+estáveis `vX.Y.Z` locais e remotas. Considera também os prefixos dos commits
+pendentes. A simulação usa apenas as referências já disponíveis no computador.
+O envio real exige Git, Python com as dependências do projeto e acesso ao
+remoto. Ele testa uma cópia temporária dos arquivos selecionados, faz o
+commit com a versão, cria uma tag anotada e solicita ao Git um envio
+atômico da branch e da tag. O lote confere as duas referências no destino
+antes de informar sucesso.
+
+Se o commit foi criado e o envio falhou, confira `git log -1` e use
+`.\subir.bat --retomar` para reenviar a mesma versão, preservando novas edições.
+Isso também cobre o caso em que a branch chegou, mas a tag ficou pendente.
+O lote atua no Git. A instalação nos Oranges continua separada. Um
+`git push` executado manualmente fora do lote não gera versão.
+
 ## Heartbeat e saúde dos equipamentos
 
 O agente atualiza o heartbeat e a saúde no arquivo local a cada 60 segundos. No
