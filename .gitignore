@@ -1,4 +1,9 @@
 .venv/
+.venv-*/
+/dados/
+*.json.gz
+.torre-api.env
+scratch/
 venv/
 __pycache__/
 *.pyc

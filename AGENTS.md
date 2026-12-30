@@ -1,7 +1,7 @@
 # Publicação do DDS no Git
 
 Quando o usuário pedir para subir alterações ao Git, use `subir.bat` na raiz do
-projeto. Em outros sistemas, use `python scripts/publicar_git.py`. O lote testa,
+projeto. Em outros sistemas, use `python app/ferramentas/publicacao/publicar_git.py`. O lote testa,
 versiona, faz o commit e envia a branch e a tag juntos. Evite `git push` direto
 e `fleet --update` nesse fluxo.
 

@@ -1,6 +1,10 @@
-#!/usr/bin/env python3
-"""Compatibilidade com o comando solicitado: python fleet --update."""
+"""Entrada de compatibilidade. A implementação fica em app/fleet.py."""
+from pathlib import Path
+import runpy
+import sys
 
-from fleet import main
 
-raise SystemExit(main())
+if __name__ == "__main__":
+    app = Path(__file__).resolve().parent / "app"
+    sys.path.insert(0, str(app))
+    runpy.run_path(str(app / "fleet.py"), run_name="__main__")

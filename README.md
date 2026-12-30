@@ -6,6 +6,10 @@ Projetado especificamente para rodar em hardware de baixo consumo como o **Orang
 
 ---
 
+**Instalações existentes** — Consulte o [roteiro de migração](documentacao/MIGRACAO.md)
+antes de atualizar os serviços nos Oranges. A [política de armazenamento](documentacao/README_SSD.md)
+explica quando o coletor permanece no cartão.
+
 ## 1. Arquitetura da Solução
 
 ### Limite de duração do turno
@@ -55,7 +59,7 @@ Identidade de equipe: quando o ROTALOG cria grupos adicionais pelo AUTOTRACK, su
 `E3T01(2)` e `E3T01(3)` são consolidados em `E3T01`. Turno, serviços, intervalos, quilometragem,
 arquivos locais, índice e caminhos na nuvem usam sempre a equipe base.
 As regras de identidade, validação, migração de snapshots e resolução por tablet ou integrantes ficam
-centralizadas em `coletor/equipes.py`.
+centralizadas em `app/coletor/equipes/identidade.py`.
 
 Quando um diário do mesmo veículo e data diverge da identidade observada, a coleta
 continua com `identitySource: UNRESOLVED`, `teamId: null` e
@@ -85,7 +89,7 @@ identidades já existem no cadastro.
    - Contadores de produtividade: `totalConcluidos` e `historicoUpdatedAt`.
 
 3. **Política de Gravação Inteligente (Custo Zero no Firebase)**:
-   - **Disco Local (`dados-local`)**: Grava todas as etapas (deslocamento, execução, intervalo, etc.) com fidelidade cirúrgica.
+   - **Disco selecionado (SSD ou contingência)**: Grava todas as etapas (deslocamento, execução, intervalo, etc.) com fidelidade cirúrgica.
    - **Firebase Storage**:
      - `index.json.gz`: Enviado apenas quando os dados operacionais mudam. Horário de coleta e versão interna não provocam envio.
      - `daily/<data>/<equipe>.json.gz`: Enviado na **abertura do turno**, quando a equipe **conclui um serviço**, quando **fecha o turno** e quando um serviço concluído recebe uma correção posterior. Inclusões, correções e remoções das classificações **Deslocamento Isolado** e **Retirado pelo COD** também acionam a fila de envio, inclusive com o turno aberto.
@@ -98,13 +102,13 @@ identidades já existem no cadastro.
 ### Organização da interface de terminal
 
 `tui.py` mantém o comando de entrada e os imports de compatibilidade. A implementação
-fica em `coletor/tui/`: `state.py` guarda o estado compartilhado; `workers.py` faz
+fica em `app/interface/`: `state.py` guarda o estado compartilhado; `workers.py` faz
 as leituras locais e executa os trabalhadores; `terminal.py` concentra curses, cores
 e primitivas; `formatting.py` formata valores; `view.py`, `details.py` e `panels.py`
 desenham as telas; `controller.py` trata a sessão e o teclado; `cli.py` configura os
 argumentos, armazenamento e logs. Os comandos de uso continuam iguais.
 
-Nos testes, o backend de terminal é substituído em `coletor.tui.terminal.curses`.
+Nos testes, o backend de terminal é substituído em `interface.terminal.curses`.
 Isso permite validar os mesmos renderizadores sem abrir um terminal real.
 
 A tecla `E` abre o panorama por Deslocamento, Execução, Intervalo, Sem execução,
@@ -160,43 +164,47 @@ Os uploads dos históricos de equipe passam pela fila persistente `rotalog/sync/
 
 Todos os destinos remotos são derivados de `ROTALOG_GCS_ROOT_PREFIX`, substituindo `{empresa}` pela chave normalizada de `--empresa`. Índice, equipes, logs e quilometragem permanecem sob essa mesma raiz. A configuração antiga `ROTALOG_GCS_CACHE_BLOB` continua aceita quando aponta para a empresa selecionada; configurações divergentes são bloqueadas antes de qualquer upload. Para executar duas empresas no mesmo equipamento, informe um `--output-dir` diferente para cada uma. O coletor detecta índices e arquivos diários identificados como pertencentes a outra empresa e interrompe o ciclo sem misturar os dados.
 
+
 ```text
 dds-coletor-rtl/
-├── coletor/
-│   ├── __init__.py
-│   ├── client.py           # Sessão autenticada no RTLWeb (/paginas/j_security_check)
-│   ├── historico.py        # Raspagem do histórico diário de equipes e eventos (Zero Pandas)
-│   ├── logs.py             # Rotação diária com compressão gzip e leitor incremental JsonlTailReader
-│   ├── parser.py           # Parsing da timeline, agrupamento de turnos e detecção de OS
-│   └── storage.py          # load_json/write_json nativos para .json.gz, diffing e GCS
-├── dados-local/            # Armazenamento local (ignorado pelo git)
-│   └── rotalog/
-│       ├── eletricistas/
-│       │   └── diario/
-│       │       └── AAAA-MM-DD.json.gz      # Índice diário compacto por equipe (tablet e eletricistas)
-│       ├── equipes/
-│       │   ├── consolidated/
-│       │   │   └── AAAA-MM-DD.json            # Diário completo de todas as equipes, somente local
-│       │   ├── current/
-│       │   │   └── index.json.gz              # Torre de controle unificada (~9.1 KB)
-│       │   └── daily/
-│       │       └── AAAA-MM-DD/
-│       │           ├── E3C03.json.gz          # Histórico detalhado da equipe no dia
-│       │           └── E3389.json.gz
-│       └── logs/
-│           ├── execucoes.jsonl                # Log ativo do dia corrente
-│           └── execucoes-AAAA-MM-DD.jsonl.gz  # Logs anteriores arquivados em GZIP
-├── .env.example            # Modelo de variáveis de ambiente
-├── .gitignore              # Proteção de credenciais e dados locais
-├── main.py                 # Daemon de coleta contínua
-├── tui.py                  # Interface interativa de terminal (Curses) com leitura incremental
-├── requirements.txt        # Apenas 4 dependências essenciais
-└── rotalog.service         # Unit systemd para execução contínua no Orange Pi
+├── app/                  Código e dependências
+│   ├── coletor/          Comunicação, processamento, armazenamento, equipes, histórico e torre
+│   ├── coleta_unica/     Coleta complementar no SSD
+│   ├── interface/        Terminal
+│   ├── api/              API de leitura
+│   ├── redundancia/      Agente e controle da frota
+│   ├── servicos/         Unidades systemd e permissões
+│   └── ferramentas/      Instalação, manutenção e publicação
+├── dados/                Local e ignorado pelo Git
+│   ├── configuracoes/    .env, .storage.env e .torre-api.env
+│   ├── credenciais/      firebase_config.json
+│   └── contingencia/     Base local na ausência do SSD
+├── documentacao/
+├── testes/
+├── main.py, tui.py, fleet
+└── subir.bat
 ```
+
+Os diretórios vazios em `dados/` são locais. O Git não os distribui.
+No Orange, mantenha o SSD no ponto de montagem já cadastrado. O diretório
+operacional fica em `/mnt/ssd/dds-coletor-rtl/chicoeletro/dados-local` para
+ChicoEletro. As subpastas de histórico, logs, filas e índices acompanham
+essa seleção. A coleta única usa sua própria pasta no mesmo SSD.
+
+Para testar o projeto a partir da raiz, execute
+`python -B -m unittest discover -s testes -t .`. Para consultar a seleção
+sem aplicar uma migração, execute
+`python app/ferramentas/instalacao/prepare_ssd.py`.
 
 ---
 
 ## Publicar uma alteração no Git pelo Windows
+
+Na primeira publicação da reorganização, a seleção precisa incluir os arquivos
+novos em `app/`, `testes/` e `documentacao/`, os atalhos na raiz, as regras
+do Git e a retirada dos caminhos antigos. Confira `git diff --cached --stat`.
+Nunca inclua `dados/`. O lote valida a mudança do caminho da versão e executa
+os testes em cópia temporária antes de criar um commit.
 
 Na raiz do projeto, use o lote para versionar e publicar em `origin` na branch
 atual. Com duplo clique, ele pede a descrição. No PowerShell, a primeira linha
@@ -220,7 +228,7 @@ o lote encerra sem criar versão.
 | `feat: adiciona alerta de disco` | `1.1.0` |
 | `feat!: altera o protocolo de réplica` | `2.0.0` |
 
-O lote compara numericamente a versão de `coletor/__init__.py` com as tags
+O lote compara numericamente a versão de `app/coletor/__init__.py` com as tags
 estáveis `vX.Y.Z` locais e remotas. Considera também os prefixos dos commits
 pendentes. A simulação usa apenas as referências já disponíveis no computador.
 O envio real exige Git, Python com as dependências do projeto e acesso ao
@@ -266,8 +274,8 @@ FLEET_NODE_ID=orange-01
 Instale as unidades fornecidas:
 
 ```bash
-sudo install -m 0644 fleet-agent.service /etc/systemd/system/fleet-agent.service
-sudo install -m 0644 fleet-agent.timer /etc/systemd/system/fleet-agent.timer
+sudo install -m 0644 app/servicos/systemd/fleet-agent.service /etc/systemd/system/fleet-agent.service
+sudo install -m 0644 app/servicos/systemd/fleet-agent.timer /etc/systemd/system/fleet-agent.timer
 sudo systemctl daemon-reload
 sudo systemctl enable --now fleet-agent.timer
 ```
@@ -279,7 +287,7 @@ apenas consulta o estado do serviço para compor a informação de saúde do hea
 
 ## 4. Dependências Mínimas
 
-O projeto requer apenas **Python 3.9+** e 4 pacotes essenciais:
+O projeto requer apenas **Python 3.11+** e 4 pacotes essenciais:
 * `requests`
 * `beautifulsoup4`
 * `google-cloud-storage`
@@ -294,7 +302,8 @@ O projeto requer apenas **Python 3.9+** e 4 pacotes essenciais:
 Crie o arquivo `.env` baseado no `.env.example`:
 
 ```bash
-cp .env.example .env
+mkdir -p dados/configuracoes dados/credenciais
+cp -n documentacao/.env.example dados/configuracoes/.env
 ```
 
 Preencha os valores:
@@ -306,7 +315,7 @@ ROTALOG_GCS_ROOT_PREFIX=dados/{empresa}/rotalog
 DDS_EMPRESA_PADRAO=ChicoEletro
 DDS_TIMEZONE=America/Sao_Paulo
 ROTALOG_UPLOAD_FIREBASE=true
-GOOGLE_APPLICATION_CREDENTIALS=serviceAccountKey.json
+# GOOGLE_APPLICATION_CREDENTIALS=/caminho/absoluto/credencial.json
 ```
 
 Coloque o arquivo de chave da conta de serviço do Google Cloud (`serviceAccountKey.json`) na raiz do diretório.
@@ -434,14 +443,14 @@ se uma nova consulta trouxer o ID real e corresponder de forma única a uma
 observação antiga, o cadastro pode preservá-lo nessa atualização normal.
 
 O fluxo pretendido para o site e o aplicativo DDS é descrito em
-[INSTRUCOES_SITE_DDS_ALTERACOES_EQUIPES.md](./INSTRUCOES_SITE_DDS_ALTERACOES_EQUIPES.md):
+[INSTRUCOES_SITE_DDS_ALTERACOES_EQUIPES.md](./documentacao/INSTRUCOES_SITE_DDS_ALTERACOES_EQUIPES.md):
 o Orange coleta e publica; o site apresenta e permite aprovar/rejeitar; o DDS
 consome o estado aceito e o histórico auditável.
 
 ```bash
-sudo install -m 0644 rotalog-history.service /etc/systemd/system/rotalog-history.service
-sudo install -m 0644 coleta-unica.service /etc/systemd/system/coleta-unica.service
-sudo install -m 0644 rotalog-history.timer /etc/systemd/system/rotalog-history.timer
+sudo install -m 0644 app/servicos/systemd/rotalog-history.service /etc/systemd/system/rotalog-history.service
+sudo install -m 0644 app/servicos/systemd/coleta-unica.service /etc/systemd/system/coleta-unica.service
+sudo install -m 0644 app/servicos/systemd/rotalog-history.timer /etc/systemd/system/rotalog-history.timer
 sudo systemctl daemon-reload
 sudo systemctl enable --now rotalog-history.timer
 sudo systemctl restart rotalog-history.timer
@@ -537,6 +546,8 @@ As coletas geram somente JSONs compactados. Os dados por contrato, equipe e serv
 
 ## 7. Instalação e Implantação no Orange Pi
 
+Em uma atualização do layout antigo, siga primeiro o [roteiro de migração](documentacao/MIGRACAO.md). A sequência abaixo pressupõe que já foram migrados os arquivos locais e os serviços.
+
 ### Teste isolado antes da implantação
 
 Em uma cópia separada do projeto, prepare o ambiente virtual e execute o smoke
@@ -547,9 +558,9 @@ ou reinicia serviços systemd.
 ```bash
 cd /opt/dds-coletor-rtl-teste
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-chmod +x scripts/orangepi-smoke-test.sh
-./scripts/orangepi-smoke-test.sh /var/lib/dds-coletor-teste
+.venv/bin/pip install -r app/requirements.txt
+chmod +x app/ferramentas/manutencao/orangepi-smoke-test.sh
+./app/ferramentas/manutencao/orangepi-smoke-test.sh /var/lib/dds-coletor-teste
 ```
 
 O teste recusa caminhos conhecidos de produção e valida os dois arquivos GZIP
@@ -565,24 +576,24 @@ sudo systemctl stop rotalog
 ### Passo 2: Clonar ou atualizar o projeto
 ```bash
 cd /home/orangepi/dds-coletor-rtl
-git pull
+git pull --ff-only
 ```
 
 ### Passo 3: Ativar o virtualenv e atualizar dependências
 ```bash
-source .venv/bin/activate
-pip install -r requirements.txt
+source .venv-3.14/bin/activate
+pip install -r app/requirements.txt
 ```
 
 ### Passo 4: Testar a execução manual (1 ciclo)
 ```bash
-.venv/bin/python main.py --once --firebase
+.venv-3.14/bin/python main.py --once --firebase
 ```
 Se o terminal exibir `{"status": "success", ...}`, a coleta e o envio funcionaram perfeitamente!
 
 ### Passo 5: Atualizar e reiniciar o serviço systemd
 ```bash
-sudo cp rotalog.service /etc/systemd/system/rotalog.service
+sudo cp app/servicos/systemd/rotalog.service /etc/systemd/system/rotalog.service
 sudo systemctl daemon-reload
 sudo systemctl enable rotalog
 sudo systemctl restart rotalog
@@ -595,5 +606,5 @@ journalctl -u rotalog -f
 
 # Ou abrir o painel gráfico interativo via SSH
 cd /home/orangepi/dds-coletor-rtl
-.venv/bin/python tui.py --view
+.venv-3.14/bin/python tui.py --view
 ```
