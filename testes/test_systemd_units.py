@@ -37,6 +37,13 @@ class SystemdUnitTests(unittest.TestCase):
         self.assertIn("Persistent=true", timer)
         self.assertIn("--reconciliar-agendado --firebase", service)
 
+    def test_ha_monitor_service_runs_monitor_module_with_led_capability(self):
+        service = (ROOT / "dds-monitor.service").read_text(encoding="utf-8")
+        self.assertIn("-m redundancia.ha_monitor", service)
+        self.assertIn("EnvironmentFile=/home/orangepi/dds-coletor-rtl/dados/configuracoes/.env", service)
+        self.assertIn("AmbientCapabilities=CAP_DAC_OVERRIDE", service)
+        self.assertIn("Restart=always", service)
+
 
 if __name__ == "__main__":
     unittest.main()

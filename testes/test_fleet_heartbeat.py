@@ -81,6 +81,29 @@ class HeartbeatTests(unittest.TestCase):
         self.assertEqual("healthy", health["overall"])
         self.assertEqual([], health["issues"])
 
+    def test_standby_role_treats_inactive_collector_as_healthy_and_active_as_critical(self):
+        standby_ok = fleet_agent.evaluate_health({
+            "role": "standby",
+            "temperatureC": 55.0,
+            "disk": {"usedPercent": 40},
+            "memory": {"totalBytes": 100, "availableBytes": 50},
+            "collector": {"serviceActive": False},
+            "rebootRequired": False,
+        })
+        self.assertEqual("healthy", standby_ok["overall"])
+        self.assertEqual([], standby_ok["issues"])
+
+        standby_active = fleet_agent.evaluate_health({
+            "role": "standby",
+            "temperatureC": 55.0,
+            "disk": {"usedPercent": 40},
+            "memory": {"totalBytes": 100, "availableBytes": 50},
+            "collector": {"serviceActive": True},
+            "rebootRequired": False,
+        })
+        self.assertEqual("critical", standby_active["overall"])
+        self.assertEqual("STANDBY_COLLECTOR_ACTIVE", standby_active["issues"][0]["code"])
+
     @patch.dict("os.environ", {"FLEET_COMMANDS_ENABLED": "true"}, clear=False)
     @patch("redundancia.fleet_agent.FleetStore.from_environment")
     @patch("redundancia.fleet_agent.publish_heartbeat")

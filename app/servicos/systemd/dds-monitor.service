@@ -1,0 +1,30 @@
+[Unit]
+Description=DDS HA Monitor - Heartbeat direto entre Orange Pis e LED standby (Fase 1)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orangepi
+Group=orangepi
+
+# Necessario para acionar a alternancia dos LEDs em /sys/class/leds no no standby.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+AmbientCapabilities=CAP_DAC_OVERRIDE
+
+WorkingDirectory=/home/orangepi/dds-coletor-rtl/app
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/home/orangepi/dds-coletor-rtl/dados/configuracoes/.env
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/home/orangepi/dds-coletor-rtl/.venv-3.14/bin/python -m redundancia.ha_monitor
+
+Restart=always
+RestartSec=5
+MemoryMax=128M
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

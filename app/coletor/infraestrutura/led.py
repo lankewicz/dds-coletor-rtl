@@ -200,6 +200,14 @@ class ProcessingLed:
             self._write(self.red_path, "0")
             self._write(self.green_path, "1")
 
+    def stop_animation(self) -> None:
+        """Interrompe a thread de animação sem alterar o estado atual dos LEDs."""
+        if not self.enabled:
+            return
+        with self._worker_lock:
+            self._stop_worker_locked()
+            self._mode = None
+
     def off(self) -> None:
         """Interrompe qualquer animação e apaga ambos os LEDs."""
         if not self.enabled:

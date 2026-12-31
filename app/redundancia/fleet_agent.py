@@ -273,10 +273,17 @@ def evaluate_health(health: dict) -> dict:
         elif temperature >= 75:
             issues.append({"code": "TEMPERATURE_HIGH", "severity": "warning", "value": temperature})
 
-    if collector.get("serviceActive") is False:
-        issues.append({"code": "COLLECTOR_INACTIVE", "severity": "critical"})
-    elif collector.get("serviceActive") is None:
-        issues.append({"code": "COLLECTOR_STATUS_UNKNOWN", "severity": "warning"})
+    role = str(health.get("role") or "primary").strip().lower()
+    if role == "standby":
+        if collector.get("serviceActive") is True:
+            issues.append({"code": "STANDBY_COLLECTOR_ACTIVE", "severity": "critical"})
+        elif collector.get("serviceActive") is None:
+            issues.append({"code": "COLLECTOR_STATUS_UNKNOWN", "severity": "warning"})
+    else:
+        if collector.get("serviceActive") is False:
+            issues.append({"code": "COLLECTOR_INACTIVE", "severity": "critical"})
+        elif collector.get("serviceActive") is None:
+            issues.append({"code": "COLLECTOR_STATUS_UNKNOWN", "severity": "warning"})
     if health.get("rebootRequired"):
         issues.append({"code": "REBOOT_REQUIRED", "severity": "warning"})
 
@@ -338,6 +345,7 @@ def collect_health(data_dir: Path, receipt: dict, *, storage=None) -> dict:
         collector_active = None
 
     health = {
+        "role": os.getenv("DDS_HA_ROLE", "primary").strip().lower() or "primary",
         "disk": disk,
         "memory": memory,
         "loadAverage": [round(value, 2) for value in os.getloadavg()] if hasattr(os, "getloadavg") else [],
