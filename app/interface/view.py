@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from datetime import datetime
 from main import LocalRotalogRunner
-from redundancia.fleet_control import parse_iso
+from redundancia.fleet_control import default_node_id, parse_iso
 from . import terminal
 from .state import TuiState, TZ
 from .formatting import _format_bytes, _format_duration
@@ -15,6 +15,35 @@ from .overview import _render_overview
 from .daily import use_daily
 from .terminal import C_DEFAULT, C_TITLE, C_OK, C_WARN, C_ERROR, C_STATUS_OK, C_STATUS_WARN, C_STATUS_ERR, C_STATUS_RUN, C_DIM, C_ACCENT, C_HEADER_BAR
 from .terminal import _box, _cp, _fill, _health_color, _init_colors, _line
+
+
+def _render_local_host_badge(screen, nodes: list[dict], min_x: int, width: int) -> None:
+    """Mostra no topo direito em qual máquina a TUI está sendo executada."""
+    local_id = default_node_id()
+    role = ""
+    for node in nodes:
+        if isinstance(node, dict) and str(node.get("nodeId") or "").strip().lower() == local_id.lower():
+            role = str(node.get("role") or "").strip().lower()
+            break
+    if not role:
+        env_role = os.getenv("DDS_HA_ROLE", "").strip().lower()
+        if env_role in {"primary", "standby"}:
+            role = env_role
+
+    role_tag = {"primary": "PRIMARIO", "standby": "STANDBY"}.get(role, "")
+    color = C_OK if role == "primary" else C_TITLE if role == "standby" else C_DEFAULT
+    full = f"EXECUTANDO EM: {local_id} [{role_tag}]" if role_tag else f"EXECUTANDO EM: {local_id}"
+    compact = f"[{local_id}]"
+
+    right_edge = width - 4
+    available = right_edge - min_x
+    if available < 4:
+        return
+    text = full if len(full) <= available else compact if len(compact) <= available else ""
+    if not text:
+        return
+    x = max(min_x, right_edge - len(text))
+    _line(screen, 0, x, text, right_edge - x + 1, _cp(color, terminal.curses.A_BOLD))
 
 
 def _format_orange_line(node: dict) -> tuple[str, int, bool]:
@@ -176,7 +205,9 @@ def _render(screen, runner: LocalRotalogRunner | None, state: TuiState) -> None:
     # -- 1. Cabeçalho --------------------------------------------------------
     _line(screen, 0, 0, "■ DDS COLETOR ROTALOG", width, _cp(C_TITLE, terminal.curses.A_BOLD))
     mode_attr = _cp(C_ACCENT, terminal.curses.A_BOLD) if is_viewer else _cp(C_OK, terminal.curses.A_BOLD)
-    _line(screen, 0, 24, f"[{title_mode}]", width - 24, mode_attr)
+    mode_text = f"[{title_mode}]"
+    _line(screen, 0, 24, mode_text, width - 24, mode_attr)
+    _render_local_host_badge(screen, data["cluster_nodes"], 24 + len(mode_text) + 2, width)
 
     empresa_str = runner.empresa if runner else state.company or os.getenv("DDS_EMPRESA_PADRAO", "ChicoEletro")
     cur_interval = state.get_interval(now)

@@ -255,7 +255,9 @@ class TuiLayoutTests(unittest.TestCase):
             {"nodeId": "dds-02", "role": "standby", "status": "online", "overall": "healthy", "stale": False},
             {"nodeId": "dds-03", "role": "standby", "status": "offline", "overall": "unknown", "stale": True},
         ]
-        rows = self.render(state, height=42, width=180)
+        with patch.dict("os.environ", {"FLEET_NODE_ID": "dds-02"}, clear=False):
+            rows = self.render(state, height=42, width=180)
+        self.assertIn("EXECUTANDO EM: dds-02 [STANDBY]", rows[0])
         self.assertIn("RESUMO OPERACIONAL", rows[4])
         self.assertIn("ORANGES", rows[4])
         self.assertIn("● dds-01 - PRIMARIO - OK", rows[5])
