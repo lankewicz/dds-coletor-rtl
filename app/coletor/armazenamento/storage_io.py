@@ -266,6 +266,69 @@ class RotalogGcsSnapshotStore:
                 logger.warning("Falha ao ler blob ROTALOG do GCS (%s): %s", blob_name, exc)
                 return {}
 
+    def load_blob_with_generation(
+        self, blob_name: str
+    ) -> tuple[dict[str, typing.Any], int | None, str]:
+        """Lê um blob JSON diferenciando 'ok', 'missing' (404) e 'error' (rede/5xx)."""
+        with self._lock:
+            try:
+                blob = self._blob_named(blob_name)
+                self._count_read()
+                if hasattr(blob, "reload"):
+                    blob.reload()
+                generation = getattr(blob, "generation", None)
+                try:
+                    payload = blob.download_as_bytes()
+                except TypeError:
+                    payload = blob.download_as_string()
+                self.bytes_downloaded += len(payload)
+                self.cycle_bytes_downloaded += len(payload)
+                if isinstance(generation, int):
+                    gen_val = generation
+                elif isinstance(generation, str) and generation.isdigit():
+                    gen_val = int(generation)
+                else:
+                    gen_val = 0
+                return _decode_json_object(payload), gen_val, "ok"
+            except Exception as exc:
+                status_code = getattr(exc, "code", None)
+                if status_code == 404:
+                    return {}, 0, "missing"
+                logger.warning("Falha ao ler blob ROTALOG do GCS (%s): %s", blob_name, exc)
+                return {}, None, "error"
+
+    def save_blob_if_generation_match(
+        self,
+        blob_name: str,
+        payload: dict[str, typing.Any],
+        generation: int,
+    ) -> tuple[bool, int | None]:
+        """Grava um blob apenas se a geração no GCS ainda for `generation` (412 -> False)."""
+        with self._lock:
+            blob = self._blob_named(blob_name)
+            raw = json.dumps(
+                payload,
+                ensure_ascii=False,
+                indent=2,
+                default=_json_cache_default,
+            ).encode("utf-8")
+            compressed = gzip.compress(raw, compresslevel=9)
+            self._count_write()
+            try:
+                blob.upload_from_string(
+                    compressed,
+                    content_type="application/json",
+                    if_generation_match=int(generation),
+                )
+            except Exception as exc:
+                if getattr(exc, "code", None) == 412:
+                    return False, None
+                raise
+            self.bytes_uploaded += len(compressed)
+            self.cycle_bytes_uploaded += len(compressed)
+            new_gen = getattr(blob, "generation", None)
+            return True, (int(new_gen) if new_gen is not None else None)
+
     def save(self, payload: dict[str, typing.Any]) -> None:
         self.save_blob(self.blob_name, payload)
 

@@ -33,8 +33,17 @@ from coletor import __version__ as DDS_VERSION
 from coletor.armazenamento.data_storage import activate_storage, assert_available, resolve_storage
 from coletor.armazenamento.storage import load_json, write_json
 from coletor.infraestrutura.led import ProcessingLed
-from redundancia.fleet_agent import current_commit, service_is_active
+from redundancia.fleet_agent import current_commit, service_is_active, systemctl
 from redundancia.fleet_control import default_node_id, parse_iso, utc_now_iso
+from redundancia.ha_fencing import (
+    FailoverConfig,
+    FailoverController,
+    LeaderLeaseStore,
+    LeaseResult,
+    LeaseSnapshot,
+    load_role_override,
+    save_role_override,
+)
 from redundancia.replication import (
     CHUNK_SIZE,
     ReplicationApplier,
@@ -189,6 +198,10 @@ class HaMonitor:
         led: ProcessingLed | None = None,
         collector_probe: Callable[[], bool | None] | None = None,
         clock_probe: Callable[[], bool | None] | None = None,
+        failover_config: FailoverConfig | None = None,
+        lease_store: LeaderLeaseStore | None = None,
+        service_controller: Callable[[str], None] | None = None,
+        shadow_collector: Callable[[], dict | None] | None = None,
     ):
         self.config = config
         self.data_dir = Path(data_dir)
@@ -199,6 +212,16 @@ class HaMonitor:
         self.led = led if led is not None else ProcessingLed()
         self._collector_probe = collector_probe or self._default_collector_probe
         self._clock_probe = clock_probe or check_clock_synchronized
+        self._service_controller = service_controller or self._default_service_controller
+        self._shadow_collector = shadow_collector or self._default_shadow_collect
+        self.failover_config = failover_config if failover_config is not None else FailoverConfig.from_env()
+
+        override = (
+            load_role_override(self.data_dir)
+            if (self.failover_config.auto_failover or self.failover_config.fencing_enabled)
+            else None
+        )
+        self._effective_role = override or self.config.role
 
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -209,19 +232,85 @@ class HaMonitor:
         self._last_local_status: dict = {}
         self._last_cluster_payload: dict = {}
         self._last_replication_summary: dict = {}
+        self._last_failover_report: dict = {}
+        self._last_smart_status: str | None = None
         self._catalog: ReplicationCatalog | None = (
             ReplicationCatalog(self.data_dir)
-            if self.config.replication_enabled and self.config.role == "primary"
+            if self.config.replication_enabled and self._effective_role == "primary"
             else None
         )
         self._applier: ReplicationApplier | None = (
             ReplicationApplier(self.data_dir)
-            if self.config.replication_enabled and self.config.role == "standby"
+            if self.config.replication_enabled and self._effective_role == "standby"
             else None
+        )
+        self._failover = FailoverController(
+            self.config.node_id,
+            self._effective_role,
+            self.version,
+            self.failover_config,
+            lease_store=lease_store,
+            on_promote=self._handle_promote,
+            on_demote=self._handle_demote,
+            on_shadow_collect=self._shadow_collector,
         )
         self._server: ThreadingHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
         self._replication_thread: threading.Thread | None = None
+
+    @property
+    def effective_role(self) -> str:
+        return self._effective_role
+
+    @staticmethod
+    def _default_service_controller(action: str) -> None:
+        if action in {"start", "stop", "restart"}:
+            systemctl(action, check=(action == "start"))
+
+    def _default_shadow_collect(self) -> dict | None:
+        """Executa pré-coleta isolada sem Firebase em diretório próprio (não altera a base oficial)."""
+        shadow_dir = self.data_dir / "rotalog" / "fleet" / "shadow"
+        try:
+            shadow_dir.mkdir(parents=True, exist_ok=True)
+            result = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "main.py"), "--once", "--no-firebase", "--output-dir", str(shadow_dir)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            ok = result.returncode == 0
+            LOG.info("Pre-coleta isolada (shadow) finalizada: ok=%s code=%d", ok, result.returncode)
+            return {"ok": ok, "returncode": result.returncode}
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOG.warning("Pre-coleta isolada (shadow) falhou: %s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    def _handle_promote(self, result: LeaseResult) -> None:
+        LOG.warning("PROMOCAO HA: assumindo papel PRIMARY (epoch=%d, motivo=%s)", result.epoch, result.reason)
+        self._effective_role = "primary"
+        save_role_override(self.data_dir, "primary", reason=f"promoted:{result.reason}", epoch=result.epoch)
+        if self._led_active:
+            self.led.stop_animation()
+            self._led_active = False
+        if self.config.replication_enabled:
+            self._applier = None
+            if self._catalog is None:
+                self._catalog = ReplicationCatalog(self.data_dir)
+        self._service_controller("start")
+
+    def _handle_demote(self, snap: LeaseSnapshot) -> None:
+        leader = snap.lease.get("leaderNodeId")
+        epoch = int(snap.lease.get("epoch") or 0)
+        LOG.error("REBAIXAMENTO HA (anti-split-brain): lider no GCS e %s (epoch=%d); parando coletor local.", leader, epoch)
+        self._effective_role = "standby"
+        self._service_controller("stop")
+        save_role_override(self.data_dir, "standby", reason=f"demoted_by:{leader}", epoch=epoch)
+        if self.config.replication_enabled:
+            self._catalog = None
+            if self._applier is None:
+                self._applier = ReplicationApplier(self.data_dir)
 
     @staticmethod
     def _default_collector_probe() -> bool | None:
@@ -257,6 +346,7 @@ class HaMonitor:
         heartbeat_path = self.data_dir / "rotalog" / "fleet" / f"{self.config.node_id}-heartbeat.json"
         heartbeat = load_json(heartbeat_path, {})
         health = dict(heartbeat.get("health") or {}) if isinstance(heartbeat, dict) else {}
+        self._last_smart_status = ((health.get("disk") or {}).get("smart") or {}).get("status")
         runtime = load_json(self.data_dir / "rotalog" / "logs" / "runtime-status.json", {})
         collector_active = self._collector_probe()
         clock_sync = self._get_clock_sync()
@@ -271,7 +361,7 @@ class HaMonitor:
             item for item in raw_issues
             if item.get("code") not in {"COLLECTOR_INACTIVE", "STANDBY_COLLECTOR_ACTIVE", "COLLECTOR_STATUS_UNKNOWN"}
         ]
-        if self.config.role == "standby":
+        if self._effective_role == "standby":
             if collector_active is True:
                 issues.append({"code": "STANDBY_COLLECTOR_ACTIVE", "severity": "critical"})
         else:
@@ -298,7 +388,7 @@ class HaMonitor:
         payload = {
             "schemaVersion": 1,
             "nodeId": self.config.node_id,
-            "role": self.config.role,
+            "role": self._effective_role,
             "status": "online",
             "version": self.version,
             "commit": self.commit,
@@ -346,7 +436,7 @@ class HaMonitor:
         if self.storage_selection is not None:
             assert_available(self.storage_selection)
 
-        if self.config.role == "primary" and self._catalog is not None:
+        if self._effective_role == "primary" and self._catalog is not None:
             result = self._catalog.scan(stop_event=self._stop)
             with self._lock:
                 self._last_replication_summary = {
@@ -366,7 +456,7 @@ class HaMonitor:
                 )
             return result
 
-        if self.config.role == "standby" and self._applier is not None:
+        if self._effective_role == "standby" and self._applier is not None:
             collector_active = self._collector_probe()
             if collector_active is True:
                 paused = {
@@ -417,7 +507,7 @@ class HaMonitor:
 
     def _sync_led(self, collector_active: bool | None) -> None:
         """Mantém alternância verde/vermelho somente em standby com coletor parado."""
-        if self.config.role == "standby" and collector_active is False:
+        if self._effective_role == "standby" and collector_active is False:
             if not self._led_active:
                 self.led.standby()
                 self._led_active = True
@@ -476,7 +566,7 @@ class HaMonitor:
             previous = self._peer_memory.get(peer.node_id) or {}
             return {
                 "nodeId": previous.get("nodeId") or peer.node_id,
-                "role": previous.get("role") or ("primary" if self.config.role == "standby" else "standby"),
+                "role": previous.get("role") or ("primary" if self._effective_role == "standby" else "standby"),
                 "status": "offline",
                 "overall": "unknown",
                 "version": previous.get("version"),
@@ -487,21 +577,36 @@ class HaMonitor:
                 "endpoint": f"{peer.host}:{peer.port}",
             }
 
-    def poll_once(self) -> dict:
+    def poll_once(self, *, now: datetime | None = None) -> dict:
         if self.storage_selection is not None:
             assert_available(self.storage_selection)
         local = self.build_local_status()
+
+        peer_entries: list[dict] = []
+        for peer in self.config.peers:
+            if peer.node_id.lower() == self.config.node_id.lower():
+                continue
+            peer_entries.append(self._probe_peer(peer, self.version))
+
+        failover_report = self._failover.evaluate(
+            local,
+            peer_entries,
+            smart_status=self._last_smart_status,
+            now=now,
+        )
+        with self._lock:
+            self._last_failover_report = failover_report
+
+        if local.get("role") != self._effective_role:
+            local = self.build_local_status()
+
         self._sync_led(local.get("collectorActive"))
 
         local_entry = {
             **local,
             "latencyMs": 0.0,
         }
-        nodes = [local_entry]
-        for peer in self.config.peers:
-            if peer.node_id.lower() == self.config.node_id.lower():
-                continue
-            nodes.append(self._probe_peer(peer, self.version))
+        nodes = [local_entry, *peer_entries]
 
         role_order = {"primary": 0, "standby": 1}
         nodes.sort(key=lambda item: (role_order.get(str(item.get("role")), 5), str(item.get("nodeId")).lower()))
@@ -511,8 +616,9 @@ class HaMonitor:
             "updatedAt": utc_now_iso(),
             "staleAfterSeconds": self.config.stale_after_seconds,
             "localNodeId": self.config.node_id,
-            "localRole": self.config.role,
+            "localRole": self._effective_role,
             "localVersion": self.version,
+            "failover": failover_report,
             "nodes": nodes,
         }
         cluster_path = self.data_dir / "rotalog" / "fleet" / "cluster-status.json"
@@ -638,7 +744,7 @@ class HaMonitor:
             self._led_active = False
 
     def _replication_loop(self) -> None:
-        if self.config.role == "standby":
+        if self._effective_role == "standby":
             # Aguarda o primeiro heartbeat para identificar o primário.
             if self._stop.wait(2.0):
                 return
@@ -659,15 +765,18 @@ class HaMonitor:
             )
             self._replication_thread.start()
         LOG.info(
-            "Monitor HA iniciado: node=%s role=%s bind=%s:%d peers=%d interval=%.0fs replication=%s(%.0fs)",
+            "Monitor HA iniciado: node=%s role=%s bind=%s:%d peers=%d interval=%.0fs replication=%s(%.0fs) failover=%s(auto=%s,fencing=%s)",
             self.config.node_id,
-            self.config.role,
+            self._effective_role,
             self.config.bind,
             port,
             len(self.config.peers),
             self.config.interval_seconds,
             "on" if self.config.replication_enabled else "off",
             self.config.replication_interval_seconds,
+            "on" if self.failover_config.enabled else "off",
+            "on" if self.failover_config.auto_failover else "off",
+            "on" if self.failover_config.fencing_enabled else "off",
         )
         try:
             while not self._stop.is_set():
@@ -703,11 +812,24 @@ def main(argv: list[str] | None = None) -> int:
 
     selection = _resolve_monitor_storage()
     config = HaMonitorConfig.from_env()
+    failover_cfg = FailoverConfig.from_env()
+    lease_store = None
+    if failover_cfg.enabled and (failover_cfg.fencing_enabled or failover_cfg.auto_failover):
+        try:
+            lease_store = LeaderLeaseStore.from_environment(
+                ROOT,
+                peak_ttl_seconds=failover_cfg.promote_peak_seconds,
+                offpeak_ttl_seconds=failover_cfg.promote_offpeak_seconds,
+            )
+        except Exception as exc:
+            LOG.warning("Nao foi possivel inicializar LeaderLeaseStore no GCS: %s", exc)
     monitor = HaMonitor(
         config,
         Path(selection.data_dir),
         storage_payload=selection.payload(),
         storage_selection=selection,
+        failover_config=failover_cfg,
+        lease_store=lease_store,
     )
 
     if args.once:

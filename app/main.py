@@ -1141,14 +1141,64 @@ class LocalRotalogRunner:
 
             self.team_registry.save()
 
+            # Fencing HA (Fase 3): quando habilitado, renova o mandato no GCS antes de
+            # publicar qualquer arquivo na nuvem. Se outro nó detiver um epoch superior,
+            # bloqueia as escritas na nuvem preservando a gravação local.
+            ha_fenced = False
+            ha_fencing_reason = None
+            if (
+                self.firebase_enabled
+                and self.firebase_store
+                and os.getenv("DDS_HA_FENCING_ENABLED", "false").strip().lower() in {"1", "true", "yes", "sim", "on"}
+            ):
+                try:
+                    from coletor import __version__ as dds_version
+                    from redundancia.fleet_control import default_node_id
+                    from redundancia.ha_fencing import FailoverConfig, LeaderLeaseStore
+
+                    ha_cfg = FailoverConfig.from_env()
+                    control_blob = f"{self.firebase_store.root_prefix}/control/leader.json.gz"
+                    lease_store = LeaderLeaseStore(
+                        self.firebase_store,
+                        control_blob,
+                        peak_ttl_seconds=ha_cfg.promote_peak_seconds,
+                        offpeak_ttl_seconds=ha_cfg.promote_offpeak_seconds,
+                    )
+                    lease_res = lease_store.renew_or_acquire(
+                        default_node_id(),
+                        dds_version,
+                        allow_takeover=False,
+                        last_collection_at=timestamp,
+                    )
+                    if not lease_res.acquired:
+                        ha_fenced = True
+                        ha_fencing_reason = lease_res.reason
+                        if lease_res.fenced:
+                            LOG.error(
+                                "FENCING HA: lideranca atual pertence a %s (epoch %s); publicacao no Firebase bloqueada.",
+                                lease_res.current_leader,
+                                lease_res.epoch,
+                            )
+                        else:
+                            LOG.warning(
+                                "FENCING HA: nao foi possivel renovar mandato no GCS (%s); publicacao no Firebase adiada.",
+                                lease_res.reason,
+                            )
+                except Exception as exc:
+                    ha_fenced = True
+                    ha_fencing_reason = str(exc)
+                    LOG.warning("FENCING HA: erro ao validar mandato no GCS (%s); publicacao adiada.", exc)
+
             from coletor.torre.activity_feed import update_activity_feed, sync_activity_feed
             feed_path = self.output_dir / "rotalog" / "events" / "current" / "index.json.gz"
             feed_status, feed_error = "disabled", None
             try:
                 feed = update_activity_feed(feed_path, self.empresa,
                                             {item[0]: item[4] for item in prepared_daily}, scraped_at)
-                if self.firebase_enabled:
+                if self.firebase_enabled and not ha_fenced:
                     feed_status = sync_activity_feed(feed_path, feed["payload"], self.firebase_store)
+                elif ha_fenced:
+                    feed_status = "fenced"
             except Exception as exc:
                 feed_status, feed_error = "pending", str(exc)
                 LOG.error("Arquivo de eventos pendente: %s", exc)
@@ -1179,12 +1229,15 @@ class LocalRotalogRunner:
             })
 
             # Envia pendências antigas e novas usando sempre a versão local mais recente.
-            daily_sync = self._flush_daily_sync_queue()
+            if ha_fenced:
+                daily_sync = {"pending": 0, "uploaded": 0, "failed": 0}
+            else:
+                daily_sync = self._flush_daily_sync_queue()
 
             # Grava o índice consolidado (index.json.gz) no Firebase Storage
             firebase_uploaded = False
-            firebase_sync_status = "disabled"
-            if self.firebase_enabled and self.firebase_store:
+            firebase_sync_status = "fenced" if ha_fenced else "disabled"
+            if self.firebase_enabled and self.firebase_store and not ha_fenced:
                 try:
                     firebase_sync_status = self._sync_index(index_equipes, timestamp, tower_summary)
                     firebase_uploaded = firebase_sync_status == "uploaded"
