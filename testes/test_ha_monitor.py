@@ -60,6 +60,7 @@ class HaMonitorTests(unittest.TestCase):
                 with self.assertRaises(HTTPError) as unauthorized:
                     urlopen(f"http://127.0.0.1:{port_b}/heartbeat", timeout=2)
                 self.assertEqual(unauthorized.exception.code, 401)
+                unauthorized.exception.close()
 
                 # Com token -> 200
                 req = Request(

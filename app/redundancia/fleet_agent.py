@@ -123,7 +123,8 @@ def validate_release(commit: str) -> None:
 
 def systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     service = os.getenv("FLEET_SERVICE_NAME", "rotalog.service")
-    prefix = [] if os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0 else ["sudo", "-n"]
+    read_only = bool(args) and args[0] == "is-active"
+    prefix = [] if read_only or os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0 else ["sudo", "-n"]
     return run(*prefix, "systemctl", *args, service, check=check, timeout=90)
 
 

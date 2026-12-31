@@ -104,6 +104,12 @@ class HeartbeatTests(unittest.TestCase):
         self.assertEqual("critical", standby_active["overall"])
         self.assertEqual("STANDBY_COLLECTOR_ACTIVE", standby_active["issues"][0]["code"])
 
+    @patch("redundancia.fleet_agent.run")
+    def test_service_is_active_queries_systemctl_without_sudo(self, run_mock):
+        run_mock.return_value = Mock(stdout="active\n")
+        self.assertTrue(fleet_agent.service_is_active())
+        self.assertEqual(run_mock.call_args.args, ("systemctl", "is-active", "rotalog.service"))
+
     @patch.dict("os.environ", {"FLEET_COMMANDS_ENABLED": "true"}, clear=False)
     @patch("redundancia.fleet_agent.FleetStore.from_environment")
     @patch("redundancia.fleet_agent.publish_heartbeat")
