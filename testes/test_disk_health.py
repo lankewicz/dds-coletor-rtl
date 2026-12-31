@@ -45,7 +45,7 @@ class DiskHealthTests(unittest.TestCase):
     def test_missing_binary(self, which):
         self.assertEqual("smartctl nao instalado", read_smart("/dev/sda")["reason"])
 
-    @patch.dict("os.environ", {"DDS_SMART_DEVICE_TYPE": "sat"})
+    @patch.dict("os.environ", {"DDS_SMART_DEVICE_TYPE": "sat", "DDS_SMART_USE_SUDO": "false"})
     @patch("coletor.infraestrutura.disk_health.shutil.which", return_value="/usr/sbin/smartctl")
     @patch("coletor.infraestrutura.disk_health.subprocess.run")
     def test_read_only_command_and_nonzero_exit(self, run, which):
@@ -54,6 +54,7 @@ class DiskHealthTests(unittest.TestCase):
         self.assertEqual(["/usr/sbin/smartctl", "-j", "-a", "-d", "sat", "/dev/sda"], run.call_args.args[0])
         self.assertEqual(8, run.call_args.kwargs["timeout"])
 
+    @patch.dict("os.environ", {"DDS_SMART_USE_SUDO": "false"})
     @patch("coletor.infraestrutura.disk_health.shutil.which", return_value="smartctl")
     @patch("coletor.infraestrutura.disk_health.subprocess.run", side_effect=subprocess.TimeoutExpired("smartctl", 8))
     def test_timeout_keeps_health_available(self, run, which):
