@@ -23,6 +23,7 @@ import threading
 import time
 from typing import Callable
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
@@ -34,6 +35,12 @@ from coletor.armazenamento.storage import load_json, write_json
 from coletor.infraestrutura.led import ProcessingLed
 from redundancia.fleet_agent import current_commit, service_is_active
 from redundancia.fleet_control import default_node_id, parse_iso, utc_now_iso
+from redundancia.replication import (
+    CHUNK_SIZE,
+    ReplicationApplier,
+    ReplicationCatalog,
+    safe_resolve_under,
+)
 
 
 LOG = logging.getLogger("dds-ha-monitor")
@@ -62,6 +69,9 @@ class HaMonitorConfig:
     stale_after_seconds: int
     http_timeout_seconds: float
     peers: tuple[PeerTarget, ...]
+    replication_enabled: bool = True
+    replication_interval_seconds: float = 30.0
+    replication_batch_limit: int = 200
 
     @classmethod
     def from_env(cls) -> "HaMonitorConfig":
@@ -73,6 +83,11 @@ class HaMonitorConfig:
         stale_after = max(15, int(os.getenv("DDS_HA_STALE_AFTER_SECONDS", str(stale_default))))
         port = int(os.getenv("DDS_HA_PORT", str(DEFAULT_PORT)))
         timeout = max(0.5, float(os.getenv("DDS_HA_HTTP_TIMEOUT_SECONDS", "3")))
+        repl_enabled = os.getenv("DDS_HA_REPLICATION_ENABLED", "true").strip().lower() in {
+            "1", "true", "yes", "sim", "on",
+        }
+        repl_interval = max(5.0, float(os.getenv("DDS_HA_REPLICATION_INTERVAL_SECONDS", "30")))
+        repl_batch = max(10, min(1000, int(os.getenv("DDS_HA_REPLICATION_BATCH_LIMIT", "200"))))
         return cls(
             node_id=default_node_id(),
             role=role,
@@ -83,6 +98,9 @@ class HaMonitorConfig:
             stale_after_seconds=stale_after,
             http_timeout_seconds=timeout,
             peers=tuple(parse_peers(os.getenv("DDS_HA_PEERS", ""))),
+            replication_enabled=repl_enabled,
+            replication_interval_seconds=repl_interval,
+            replication_batch_limit=repl_batch,
         )
 
 
@@ -190,8 +208,20 @@ class HaMonitor:
         self._peer_memory: dict[str, dict] = {}
         self._last_local_status: dict = {}
         self._last_cluster_payload: dict = {}
+        self._last_replication_summary: dict = {}
+        self._catalog: ReplicationCatalog | None = (
+            ReplicationCatalog(self.data_dir)
+            if self.config.replication_enabled and self.config.role == "primary"
+            else None
+        )
+        self._applier: ReplicationApplier | None = (
+            ReplicationApplier(self.data_dir)
+            if self.config.replication_enabled and self.config.role == "standby"
+            else None
+        )
         self._server: ThreadingHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
+        self._replication_thread: threading.Thread | None = None
 
     @staticmethod
     def _default_collector_probe() -> bool | None:
@@ -255,6 +285,10 @@ class HaMonitor:
             if not any(item.get("code") == "HEARTBEAT_DESATUALIZADO" for item in issues):
                 issues.append({"code": "HEARTBEAT_DESATUALIZADO", "severity": "warning"})
 
+        replication = self.replication_summary()
+        if replication and replication.get("lastError"):
+            issues.append({"code": "REPLICATION_ERROR", "severity": "warning"})
+
         base_overall = "healthy"
         if health.get("disk", {}).get("error"):
             base_overall = "critical"
@@ -278,9 +312,108 @@ class HaMonitor:
             "clockSynchronized": clock_sync,
             "issues": [item.get("code") for item in issues if item.get("code")],
         }
+        if replication:
+            payload["replication"] = replication
         with self._lock:
             self._last_local_status = payload
         return payload
+
+    def replication_summary(self) -> dict:
+        if not self.config.replication_enabled:
+            return {}
+        with self._lock:
+            if self._last_replication_summary:
+                return dict(self._last_replication_summary)
+        if self._catalog is not None:
+            return self._catalog.summary()
+        if self._applier is not None:
+            return self._applier.summary()
+        return {}
+
+    def _select_replication_source(self) -> PeerTarget | None:
+        if not self.config.peers:
+            return None
+        for peer in self.config.peers:
+            mem = self._peer_memory.get(peer.node_id) or {}
+            if mem.get("role") == "primary":
+                return peer
+        return self.config.peers[0] if len(self.config.peers) == 1 else None
+
+    def replicate_once(self) -> dict | None:
+        """Executa um ciclo de scan (primary) ou sincronização incremental (standby)."""
+        if not self.config.replication_enabled:
+            return None
+        if self.storage_selection is not None:
+            assert_available(self.storage_selection)
+
+        if self.config.role == "primary" and self._catalog is not None:
+            result = self._catalog.scan(stop_event=self._stop)
+            with self._lock:
+                self._last_replication_summary = {
+                    "mode": "source",
+                    "catalogId": result["catalogId"],
+                    "latestRevision": result["latestRevision"],
+                    "trackedFiles": result["trackedFiles"],
+                    "lastScanAt": result["lastScanAt"],
+                }
+            if result["updatedFiles"] or result["deletedFiles"]:
+                LOG.info(
+                    "Catalogo HA atualizado: rev=%d rastreados=%d atualizados=%d removidos=%d",
+                    result["latestRevision"],
+                    result["trackedFiles"],
+                    result["updatedFiles"],
+                    result["deletedFiles"],
+                )
+            return result
+
+        if self.config.role == "standby" and self._applier is not None:
+            collector_active = self._collector_probe()
+            if collector_active is True:
+                paused = {
+                    **self._applier.summary(),
+                    "paused": True,
+                    "reason": "collector_active",
+                }
+                with self._lock:
+                    self._last_replication_summary = paused
+                LOG.warning("Replicacao pausada: coletor ativo em no standby.")
+                return paused
+
+            source = self._select_replication_source()
+            if source is None:
+                return None
+
+            base_url = f"http://{source.host}:{source.port}"
+            result = self._applier.sync_from_source(
+                base_url,
+                source_node_id=source.node_id,
+                token=self.config.token,
+                timeout=max(10.0, self.config.http_timeout_seconds * 5),
+                batch_limit=self.config.replication_batch_limit,
+                storage_selection=self.storage_selection,
+            )
+            with self._lock:
+                self._last_replication_summary = {
+                    key: value
+                    for key, value in result.items()
+                    if key not in {"batchApplied", "batchMatched", "batchDeleted", "batchBytes", "hasMore"}
+                }
+            if result.get("lastError"):
+                LOG.warning("Replicacao de %s com erro: %s", source.node_id, result["lastError"])
+            elif result.get("batchApplied") or result.get("batchDeleted"):
+                LOG.info(
+                    "Replicacao de %s: rev=%d/%d aplicados=%d ja_iguais=%d removidos=%d bytes=%d",
+                    source.node_id,
+                    result["appliedRevision"],
+                    result["sourceRevision"],
+                    result["batchApplied"],
+                    result["batchMatched"],
+                    result["batchDeleted"],
+                    result["batchBytes"],
+                )
+            return result
+
+        return None
 
     def _sync_led(self, collector_active: bool | None) -> None:
         """Mantém alternância verde/vermelho somente em standby com coletor parado."""
@@ -335,6 +468,8 @@ class HaMonitor:
                 "issues": issues,
                 "endpoint": f"{peer.host}:{peer.port}",
             }
+            if isinstance(payload.get("replication"), dict):
+                entry["replication"] = payload["replication"]
             self._peer_memory[peer.node_id] = dict(entry)
             return entry
         except (HTTPError, URLError, OSError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
@@ -405,7 +540,9 @@ class HaMonitor:
                 if not monitor._authorized(self.headers):
                     self._send_json(401, {"error": "unauthorized"})
                     return
-                path = self.path.split("?", 1)[0]
+                parsed = urlsplit(self.path)
+                path = parsed.path
+                query = parse_qs(parsed.query)
                 if path in {"/heartbeat", "/health"}:
                     with monitor._lock:
                         cached = dict(monitor._last_local_status)
@@ -416,6 +553,46 @@ class HaMonitor:
                     with monitor._lock:
                         payload = dict(monitor._last_cluster_payload)
                     self._send_json(200, payload)
+                    return
+                if path == "/replication/changes":
+                    if not monitor.config.replication_enabled or monitor._catalog is None:
+                        self._send_json(409, {"error": "not_replication_source"})
+                        return
+                    try:
+                        since = int((query.get("since") or ["0"])[0])
+                        limit = int((query.get("limit") or [str(monitor.config.replication_batch_limit)])[0])
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid_query"})
+                        return
+                    self._send_json(200, monitor._catalog.changes_since(since, limit=limit))
+                    return
+                if path == "/replication/file":
+                    if not monitor.config.replication_enabled or monitor._catalog is None:
+                        self._send_json(409, {"error": "not_replication_source"})
+                        return
+                    rel_path = (query.get("path") or [""])[0]
+                    try:
+                        target = safe_resolve_under(monitor.data_dir, rel_path)
+                    except ValueError:
+                        self._send_json(403, {"error": "forbidden_path"})
+                        return
+                    if not target.is_file() or target.is_symlink():
+                        self._send_json(404, {"error": "file_not_found"})
+                        return
+                    try:
+                        size = target.stat().st_size
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(size))
+                        self.end_headers()
+                        with target.open("rb") as stream:
+                            while True:
+                                chunk = stream.read(CHUNK_SIZE)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                    except OSError:
+                        return
                     return
                 self._send_json(404, {"error": "not_found"})
 
@@ -453,20 +630,44 @@ class HaMonitor:
         if self._server_thread is not None:
             self._server_thread.join(timeout=2.0)
             self._server_thread = None
+        if self._replication_thread is not None:
+            self._replication_thread.join(timeout=2.0)
+            self._replication_thread = None
         if self._led_active:
             self.led.off()
             self._led_active = False
 
+    def _replication_loop(self) -> None:
+        if self.config.role == "standby":
+            # Aguarda o primeiro heartbeat para identificar o primário.
+            if self._stop.wait(2.0):
+                return
+        while not self._stop.is_set():
+            try:
+                self.replicate_once()
+            except Exception as exc:
+                LOG.warning("Falha no ciclo de replicacao HA: %s", exc)
+            self._stop.wait(self.config.replication_interval_seconds)
+
     def serve_forever(self) -> int:
         port = self.start_http_server()
+        if self.config.replication_enabled:
+            self._replication_thread = threading.Thread(
+                target=self._replication_loop,
+                name="dds-ha-replication",
+                daemon=True,
+            )
+            self._replication_thread.start()
         LOG.info(
-            "Monitor HA iniciado: node=%s role=%s bind=%s:%d peers=%d interval=%.0fs",
+            "Monitor HA iniciado: node=%s role=%s bind=%s:%d peers=%d interval=%.0fs replication=%s(%.0fs)",
             self.config.node_id,
             self.config.role,
             self.config.bind,
             port,
             len(self.config.peers),
             self.config.interval_seconds,
+            "on" if self.config.replication_enabled else "off",
+            self.config.replication_interval_seconds,
         )
         try:
             while not self._stop.is_set():
